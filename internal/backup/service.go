@@ -817,23 +817,19 @@ func (s *Service) restoreArchive(ctx context.Context, backupPath string, report 
 
 	reportRestoreProgress(report, "Restoring Docker data…", 88)
 	dockerContainers, err := readDockerContainerArchive(stagingPath)
-	dockerReady := true
+	if err == nil {
+		err = dockercontainer.Stop(ctx, dockerContainers)
+	}
 	if err != nil {
 		recordFailure("docker_containers", "Docker containers were not restored", err)
-		dockerReady = false
-	} else if err := dockercontainer.Stop(ctx, dockerContainers); err != nil {
-		recordFailure("docker_containers", "Docker containers were not restored", err)
-		dockerReady = false
+		return result, nil
 	}
-	if dockerReady {
-		result.RestoredDockerData, err = s.restoreDockerData(stagingPath)
-		if err != nil {
-			recordFailure("docker_data", "Docker data and containers were not restored", err)
-		}
-	} else {
-		dockerContainers = nil
+	result.RestoredDockerData, err = s.restoreDockerData(stagingPath)
+	if err != nil {
+		recordFailure("docker_data", "Docker volume restore failed. Containers were not replaced and may remain stopped", err)
+		return result, nil
 	}
-	restoredContainers, err := dockercontainer.Restore(ctx, dockerContainers, s.dockerDataPath(), func(progress dockercontainer.RestoreProgress) {
+	result.RestoredContainers, err = dockercontainer.Restore(ctx, dockerContainers, s.dockerDataPath(), func(progress dockercontainer.RestoreProgress) {
 		percent := 92
 		if progress.Pulling {
 			percent = 89
@@ -847,7 +843,6 @@ func (s *Service) restoreArchive(ctx context.Context, backupPath string, report 
 		}
 		reportRestoreProgress(report, label, percent)
 	})
-	result.RestoredContainers = restoredContainers
 	if err != nil {
 		recordFailure("docker_containers", "Some Docker containers were not restored", err)
 	}
@@ -1257,15 +1252,7 @@ func (s *Service) collectSites(hostnames []string) ([]siteArchive, error) {
 
 		info, err := os.Stat(rootPath)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				if err := os.MkdirAll(rootPath, 0o755); err != nil {
-					return nil, fmt.Errorf("create site root for %q: %w", record.Hostname, err)
-				}
-				info, err = os.Stat(rootPath)
-			}
-			if err != nil {
-				return nil, fmt.Errorf("stat site root for %q: %w", record.Hostname, err)
-			}
+			return nil, fmt.Errorf("cannot back up site %q: %w", record.Hostname, err)
 		}
 		if !info.IsDir() {
 			return nil, fmt.Errorf("site root for %q is not a directory", record.Hostname)
@@ -1987,22 +1974,11 @@ func (s *Service) restoreSiteArchives(stagingPath string) ([]string, error) {
 		}
 
 		targetRoot, err := s.siteRootPath(hostname)
+		if err == nil {
+			err = restoreSiteContents(filepath.Join(sitesPath, entry.Name()), targetRoot)
+		}
 		if err != nil {
 			restoreErrors = append(restoreErrors, fmt.Errorf("restore site %q: %w", hostname, err))
-			continue
-		}
-		if err := os.MkdirAll(targetRoot, 0o755); err != nil {
-			restoreErrors = append(restoreErrors, fmt.Errorf("create site restore directory %q: %w", targetRoot, err))
-			continue
-		}
-		if err := clearDirectoryContents(targetRoot, nil); err != nil {
-			restoreErrors = append(restoreErrors, fmt.Errorf("clear site restore directory %q: %w", targetRoot, err))
-			continue
-		}
-
-		sourceRoot := filepath.Join(sitesPath, hostname)
-		if err := copyTreeContents(sourceRoot, targetRoot); err != nil {
-			restoreErrors = append(restoreErrors, fmt.Errorf("copy site restore directory %q: %w", targetRoot, err))
 			continue
 		}
 		restored = append(restored, hostname)
@@ -2010,6 +1986,28 @@ func (s *Service) restoreSiteArchives(stagingPath string) ([]string, error) {
 
 	sort.Strings(restored)
 	return restored, errors.Join(restoreErrors...)
+}
+
+func restoreSiteContents(sourceRoot, targetRoot string) error {
+	if err := os.MkdirAll(targetRoot, 0o755); err != nil {
+		return err
+	}
+	// Older backups could contain an empty directory for a missing site.
+	entries, err := os.ReadDir(sourceRoot)
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		existing, err := os.ReadDir(targetRoot)
+		if len(existing) > 0 {
+			return errors.New("site backup is empty, existing files were preserved")
+		}
+		return err
+	}
+	if err := clearDirectoryContents(targetRoot, nil); err != nil {
+		return err
+	}
+	return copyTreeContents(sourceRoot, targetRoot)
 }
 
 func (s *Service) restoreDatabaseDumps(ctx context.Context, stagingPath string) ([]string, error) {
