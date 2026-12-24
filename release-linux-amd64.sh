@@ -11,7 +11,7 @@ If tag is omitted, the next vMAJOR.MINOR.PATCH tag is selected automatically.
 If the requested tag already exists, the patch version is increased until an
 available tag is found.
 
-Requirements: git, curl, go, npm, and an HTTPS GitHub token in .git/config.
+Requirements: git, curl, go, npm, and GitHub auth (GITHUB_TOKEN/GH_TOKEN, gh CLI, git credentials, or HTTPS token in .git/config).
 
 Options:
   --title <title>        Release title. Defaults to the tag.
@@ -86,20 +86,31 @@ origin_url() {
 }
 
 github_token() {
-  local auth url
+  local auth url token
+  token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+  if [[ -n "$token" ]]; then
+    printf '%s\n' "$token"
+    return
+  fi
   url="$(origin_url)"
   case "$url" in
     https://*:*@github.com/*)
       auth="${url#https://}"
       auth="${auth%@github.com/*}"
       printf '%s\n' "${auth#*:}"
-      ;;
-    *)
-      echo "origin URL in .git/config must include an HTTPS GitHub token" >&2
-      echo "expected: https://USER:TOKEN@github.com/OWNER/REPO.git" >&2
-      exit 1
+      return
       ;;
   esac
+  if command -v gh >/dev/null 2>&1 && token="$(gh auth token 2>/dev/null)" && [[ -n "$token" ]]; then
+    printf '%s\n' "$token"
+    return
+  fi
+  if token="$(printf 'protocol=https\nhost=github.com\n\n' | GIT_TERMINAL_PROMPT=0 git credential fill 2>/dev/null | sed -n 's/^password=//p' | head -n 1)" && [[ -n "$token" ]]; then
+    printf '%s\n' "$token"
+    return
+  fi
+  echo "GitHub token not found; set GITHUB_TOKEN/GH_TOKEN, sign in with gh, configure git credentials, or include a token in .git/config origin URL" >&2
+  exit 1
 }
 
 json_payload() {
