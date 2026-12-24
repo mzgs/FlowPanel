@@ -92,6 +92,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { segmentedTabClassName } from "@/components/ui/tabs";
 import { formatBytes } from "@/lib/format";
 import { cn, getErrorMessage } from "@/lib/utils";
@@ -1725,7 +1726,7 @@ type DockerContainerSettingsDialogProps = {
     ports: DockerContainerPortMapping[],
     environment: EnvironmentVariable[],
     volumes: DockerContainerVolumeMapping[],
-    limits: { cpu_limit?: number; memory_limit_bytes?: number },
+    options: { auto_start?: boolean; cpu_limit?: number; memory_limit_bytes?: number },
   ) => Promise<void>;
   onContainerChanged: (container: DockerContainer) => void;
 };
@@ -1739,6 +1740,7 @@ function DockerContainerSettingsDialog({
   onContainerChanged,
 }: DockerContainerSettingsDialogProps) {
   const [settings, setSettings] = useState<DockerContainerSettings | null>(null);
+  const [autoStart, setAutoStart] = useState(false);
   const [ports, setPorts] = useState<DockerContainerPortMapping[]>([]);
   const [environment, setEnvironment] = useState<EnvironmentVariable[]>([]);
   const [volumes, setVolumes] = useState<DockerContainerVolumeMapping[]>([]);
@@ -1757,6 +1759,7 @@ function DockerContainerSettingsDialog({
 
     if (!open || !container) {
       setSettings(null);
+      setAutoStart(false);
       setPorts([]);
       setEnvironment([]);
       setVolumes([]);
@@ -1769,6 +1772,7 @@ function DockerContainerSettingsDialog({
 
     const requestID = requestIDRef.current;
     setSettings(null);
+    setAutoStart(false);
     setPorts([]);
     setEnvironment([]);
     setVolumes([]);
@@ -1784,6 +1788,7 @@ function DockerContainerSettingsDialog({
         }
 
         setSettings(nextSettings);
+        setAutoStart(nextSettings.auto_start);
         setPorts(nextSettings.ports);
         setEnvironment(nextSettings.environment);
         setVolumes(nextSettings.volumes);
@@ -1833,6 +1838,7 @@ function DockerContainerSettingsDialog({
             read_only: volume.read_only,
           })),
         {
+          auto_start: autoStart !== settings?.auto_start ? autoStart : undefined,
           cpu_limit: cpuLimitValue !== settings?.cpu_limit ? cpuLimitValue : undefined,
           memory_limit_bytes: memoryLimitBytes !== settings?.memory_limit_bytes ? memoryLimitBytes : undefined,
         },
@@ -1865,7 +1871,8 @@ function DockerContainerSettingsDialog({
   }
 
   const dirty = settings
-    ? !sameDockerPortMappings(ports, settings.ports) ||
+    ? autoStart !== settings.auto_start ||
+      !sameDockerPortMappings(ports, settings.ports) ||
       !sameEnvironmentVariables(environment, settings.environment) ||
       !sameDockerVolumeMappings(volumes, settings.volumes) ||
       cpuLimitValue !== settings.cpu_limit ||
@@ -1888,7 +1895,7 @@ function DockerContainerSettingsDialog({
         <DialogHeader>
           <DialogTitle>Container settings</DialogTitle>
           <DialogDescription>
-            Change resource limits, published ports, environment variables, and volume mappings for{" "}
+            Change auto-start, resource limits, published ports, environment variables, and volume mappings for{" "}
             {container ? getContainerLabel(container) : "this container"}. Saving recreates the container with the new
             configuration.
           </DialogDescription>
@@ -1912,6 +1919,28 @@ function DockerContainerSettingsDialog({
             <div className="flex items-center gap-2 rounded-xl border border-[var(--app-border)] bg-[var(--app-bg-2)] px-4 py-4 text-sm text-muted-foreground">
               <LoaderCircle className="h-4 w-4 animate-spin" />
               Loading container settings...
+            </div>
+          ) : null}
+
+          {!loading && settings ? (
+            <div className="flex items-start justify-between gap-3 border-b border-[var(--app-border)] pb-3">
+              <div className="space-y-0.5">
+                <label htmlFor="docker_auto_start" className="text-sm font-medium">
+                  Auto-start on system start
+                </label>
+                <p className="text-xs text-muted-foreground">
+                  Start this container automatically when the system or FlowPanel starts, even if it was stopped or paused.
+                </p>
+              </div>
+              <Switch
+                id="docker_auto_start"
+                checked={autoStart}
+                disabled={saving || uploadingVolumeIndex !== null}
+                onCheckedChange={(checked) => {
+                  setError(null);
+                  setAutoStart(checked);
+                }}
+              />
             </div>
           ) : null}
 
@@ -3173,7 +3202,7 @@ export function DockerPage() {
     ports: DockerContainerPortMapping[],
     environment: EnvironmentVariable[],
     volumes: DockerContainerVolumeMapping[],
-    limits: { cpu_limit?: number; memory_limit_bytes?: number },
+    options: { auto_start?: boolean; cpu_limit?: number; memory_limit_bytes?: number },
   ) {
     if (activeContainerID !== null) {
       return;
@@ -3184,7 +3213,7 @@ export function DockerPage() {
     clearContainerActionError(container.id);
 
     try {
-      const nextContainer = await updateDockerContainerSettings(container.id, { ports, environment, volumes, ...limits });
+      const nextContainer = await updateDockerContainerSettings(container.id, { ports, environment, volumes, ...options });
       clearContainerActionError(container.id);
       setContainers((current) =>
         sortDockerContainers([

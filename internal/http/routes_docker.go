@@ -124,6 +124,7 @@ type saveDockerContainerImageRequest struct {
 }
 
 type dockerContainerSettings struct {
+	AutoStart            bool                         `json:"auto_start"`
 	CPULimit             float64                      `json:"cpu_limit"`
 	MemoryLimitBytes     int64                        `json:"memory_limit_bytes"`
 	Ports                []dockerContainerPortMapping `json:"ports"`
@@ -138,6 +139,7 @@ type dockerContainerSettingsResponse struct {
 }
 
 type updateDockerContainerSettingsRequest struct {
+	AutoStart        *bool                        `json:"auto_start"`
 	CPULimit         *float64                     `json:"cpu_limit"`
 	MemoryLimitBytes *int64                       `json:"memory_limit_bytes"`
 	Ports            []dockerContainerPortMapping `json:"ports"`
@@ -843,6 +845,9 @@ func (a *apiRoutes) registerDockerRoutes(r chi.Router) {
 				applyDockerContainerVolumes(&record, *input.Volumes),
 			)
 		}
+		if input.AutoStart != nil {
+			dockercontainer.SetAutoStart(&record, *input.AutoStart)
+		}
 		fieldErrors = mergeDockerValidationErrors(fieldErrors, applyDockerContainerResourceLimits(&record, input))
 		if len(fieldErrors) > 0 {
 			writeValidationFailed(w, fieldErrors)
@@ -1100,6 +1105,7 @@ func dockerContainerSettingsFromRecord(record dockerInspectRecord) dockerContain
 	}
 
 	return dockerContainerSettings{
+		AutoStart:            dockercontainer.AutoStartEnabled(record),
 		CPULimit:             cpuLimit,
 		MemoryLimitBytes:     record.HostConfig.Memory,
 		Ports:                dockerContainerPortMappings(record),

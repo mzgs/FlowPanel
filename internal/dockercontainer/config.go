@@ -18,8 +18,11 @@ import (
 )
 
 const (
-	imagePullIdleTimeout    = 5 * time.Minute
-	restoreProgressInterval = 5 * time.Second
+	AutoStartLabel           = "flowpanel.auto_start"
+	imagePullIdleTimeout     = 5 * time.Minute
+	restoreProgressInterval  = 5 * time.Second
+	autoStartSnapshotTimeout = 15 * time.Second
+	autoStartActionTimeout   = 30 * time.Second
 )
 
 type Record struct {
@@ -87,12 +90,14 @@ type Mount struct {
 }
 
 type StateRecord struct {
-	Status    string `json:"Status"`
-	Running   bool   `json:"Running"`
-	OOMKilled bool   `json:"OOMKilled"`
-	Dead      bool   `json:"Dead"`
-	Error     string `json:"Error"`
-	ExitCode  int    `json:"ExitCode"`
+	Status     string `json:"Status"`
+	Running    bool   `json:"Running"`
+	Paused     bool   `json:"Paused"`
+	Restarting bool   `json:"Restarting"`
+	OOMKilled  bool   `json:"OOMKilled"`
+	Dead       bool   `json:"Dead"`
+	Error      string `json:"Error"`
+	ExitCode   int    `json:"ExitCode"`
 }
 
 type Network struct {
@@ -360,6 +365,80 @@ func Start(ctx context.Context, records []Record) error {
 		}
 	}
 	return errors.Join(startErrors...)
+}
+
+func AutoStartEnabled(record Record) bool {
+	return strings.EqualFold(strings.TrimSpace(record.Config.Labels[AutoStartLabel]), "true")
+}
+
+func SetAutoStart(record *Record, enabled bool) {
+	if record.Config.Labels == nil {
+		record.Config.Labels = make(map[string]string, 1)
+	}
+	// Explicit "false" overrides an inherited label from a committed image.
+	record.Config.Labels[AutoStartLabel] = strconv.FormatBool(enabled)
+}
+
+func StartAutoStart(ctx context.Context) ([]string, error) {
+	if _, err := exec.LookPath("docker"); err != nil {
+		return nil, nil
+	}
+	snapshotCtx, cancelSnapshot := context.WithTimeout(ctx, autoStartSnapshotTimeout)
+	records, err := Snapshot(snapshotCtx)
+	cancelSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	var started []string
+	var startErrors []error
+	for _, record := range records {
+		if !AutoStartEnabled(record) {
+			continue
+		}
+		action := autoStartAction(record.State)
+		if action == "" {
+			continue
+		}
+		name := strings.TrimPrefix(strings.TrimSpace(record.Name), "/")
+		target := strings.TrimSpace(record.ID)
+		if name == "" {
+			name = target
+		}
+		if target == "" {
+			target = name
+		}
+		if target == "" {
+			continue
+		}
+		actionCtx, cancel := context.WithTimeout(ctx, autoStartActionTimeout)
+		err := CheckProtection(actionCtx, record)
+		if err == nil {
+			err = RunAction(actionCtx, target, action)
+		}
+		cancel()
+		if err != nil {
+			startErrors = append(startErrors, fmt.Errorf("%s Docker container %q: %w", action, name, err))
+			continue
+		}
+		started = append(started, name)
+	}
+	return started, errors.Join(startErrors...)
+}
+
+func autoStartAction(state StateRecord) string {
+	status := strings.ToLower(strings.TrimSpace(state.Status))
+	switch {
+	case status == "removing":
+		return ""
+	case state.Paused || status == "paused":
+		return "unpause"
+	case state.Restarting || status == "restarting":
+		return "restart"
+	case state.Running && (status == "" || status == "running"):
+		return ""
+	default:
+		return "start"
+	}
 }
 
 func CreateArgs(record Record) []string {

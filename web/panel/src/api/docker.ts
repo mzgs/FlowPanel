@@ -56,6 +56,7 @@ export type DockerContainerDetails = {
 };
 
 export type DockerContainerSettings = {
+  auto_start: boolean;
   cpu_limit: number;
   memory_limit_bytes: number;
   ports: DockerContainerPortMapping[];
@@ -336,6 +337,7 @@ export async function fetchDockerContainerSettings(containerID: string): Promise
   const payload = (await response.json()) as DockerContainerSettingsPayload;
   return {
     ...payload.settings,
+    auto_start: Boolean(payload.settings.auto_start),
     ports: normalizeDockerPortMappings(payload.settings.ports),
     environment: normalizeEnvironmentVariables(payload.settings.environment),
     volumes: normalizeDockerVolumeMappings(payload.settings.volumes),
@@ -345,6 +347,7 @@ export async function fetchDockerContainerSettings(containerID: string): Promise
 export async function updateDockerContainerSettings(
   containerID: string,
   input: {
+    auto_start?: boolean;
     ports: DockerContainerPortMapping[];
     environment: EnvironmentVariable[];
     volumes: DockerContainerVolumeMapping[];

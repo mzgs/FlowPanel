@@ -29,6 +29,7 @@ import (
 	"flowpanel/internal/config"
 	flowcron "flowpanel/internal/cron"
 	"flowpanel/internal/db"
+	"flowpanel/internal/dockercontainer"
 	"flowpanel/internal/domain"
 	"flowpanel/internal/events"
 	"flowpanel/internal/files"
@@ -78,11 +79,12 @@ type namedStore struct {
 }
 
 const (
-	installedBinaryPath = "/usr/local/bin/flowpanel"
-	installerURL        = "https://raw.githubusercontent.com/mzgs/FlowPanel/main/install.sh"
-	macosLaunchdLabel   = "com.mzgs.flowpanel"
-	pm2StartupAttempts  = 3
-	pm2StartupTimeout   = 30 * time.Second
+	installedBinaryPath   = "/usr/local/bin/flowpanel"
+	installerURL          = "https://raw.githubusercontent.com/mzgs/FlowPanel/main/install.sh"
+	macosLaunchdLabel     = "com.mzgs.flowpanel"
+	pm2StartupAttempts    = 3
+	pm2StartupTimeout     = 30 * time.Second
+	dockerStartupAttempts = 6
 )
 
 var version = "0.0.0"
@@ -1962,17 +1964,32 @@ func runServer() error {
 	}); err != nil {
 		return fmt.Errorf("start ftp runtime: %w", err)
 	}
-	if err := firewallService.Reconcile(context.Background(), firewall.Config{
-		AdminAddr:       cfg.AdminListenAddr,
-		HTTPAddr:        cfg.PublicHTTPAddr,
-		HTTPSAddr:       cfg.PublicHTTPSAddr,
-		FTPEnabled:      settingsRecord.FTPEnabled,
-		FTPPort:         settingsRecord.FTPPort,
-		FTPPassivePorts: settingsRecord.FTPPassivePorts,
-		DomainPorts:     domain.TargetPorts(domainService.List()),
-	}); err != nil {
+	reconcileFirewall := func(ctx context.Context, record settings.Record) error {
+		return firewallService.Reconcile(ctx, firewall.Config{
+			AdminAddr:       cfg.AdminListenAddr,
+			HTTPAddr:        cfg.PublicHTTPAddr,
+			HTTPSAddr:       cfg.PublicHTTPSAddr,
+			FTPEnabled:      record.FTPEnabled,
+			FTPPort:         record.FTPPort,
+			FTPPassivePorts: record.FTPPassivePorts,
+			DomainPorts:     domain.TargetPorts(domainService.List()),
+		})
+	}
+	if err := reconcileFirewall(context.Background(), settingsRecord); err != nil {
 		logger.Error("reconcile managed firewall at startup failed", zap.Error(err))
 	}
+	dockerAutoStartCtx, stopDockerAutoStart := context.WithCancel(context.Background())
+	defer stopDockerAutoStart()
+	go syncDockerAutoStartAtStartup(dockerAutoStartCtx, logger, func(ctx context.Context) {
+		record, err := settingsService.Get(ctx)
+		if err != nil {
+			logger.Error("load settings for docker auto-start firewall reconcile failed", zap.Error(err))
+			return
+		}
+		if err := reconcileFirewall(ctx, record); err != nil {
+			logger.Error("reconcile managed firewall after docker auto-start failed", zap.Error(err))
+		}
+	})
 	systemMonitorService.Start()
 	scheduler.Start()
 	alertService.Start()
@@ -2016,6 +2033,7 @@ func runServer() error {
 	case sig := <-signalCh:
 		logger.Info("shutdown signal received", zap.String("signal", sig.String()))
 	}
+	stopDockerAutoStart()
 
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancelShutdown()
@@ -2078,5 +2096,32 @@ func syncPM2AtStartup(manager pm2.Manager, logger *zap.Logger) {
 		}
 		logger.Warn("restore pm2 processes at startup failed; retrying", zap.Int("attempt", attempt), zap.Error(err))
 		time.Sleep(time.Duration(attempt) * time.Second)
+	}
+}
+
+func syncDockerAutoStartAtStartup(ctx context.Context, logger *zap.Logger, reconcileFirewall func(context.Context)) {
+	for attempt := 1; attempt <= dockerStartupAttempts; attempt++ {
+		started, err := dockercontainer.StartAutoStart(ctx)
+		if len(started) > 0 {
+			logger.Info("auto-started docker containers at startup", zap.Strings("containers", started), zap.Int("attempt", attempt))
+			if reconcileFirewall != nil {
+				reconcileFirewall(ctx)
+			}
+		}
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		if attempt == dockerStartupAttempts {
+			logger.Error("auto-start docker containers at startup failed", zap.Int("attempts", attempt), zap.Error(err))
+			return
+		}
+		logger.Warn("auto-start docker containers at startup failed; retrying", zap.Int("attempt", attempt), zap.Error(err))
+		timer := time.NewTimer(time.Duration(attempt*2) * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
 }
