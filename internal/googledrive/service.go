@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,7 +29,13 @@ const (
 	appPropertyBackupFolder = "backup_folder"
 	userinfoEmailScope      = "https://www.googleapis.com/auth/userinfo.email"
 	maxOAuthCredentialsSize = 1 << 20
+	retryMaxAttempts        = 6
+	retryBaseDelay          = time.Second
 )
+
+var googleHTTPClient = &http.Client{
+	Transport: &retryTransport{base: http.DefaultTransport},
+}
 
 var (
 	ErrNotConfigured          = errors.New("google drive integration is not configured")
@@ -161,7 +169,9 @@ func (s *Service) Exchange(ctx context.Context, redirectURI string, code string)
 		return Connection{}, errors.New("google drive authorization code is required")
 	}
 
-	token, err := s.oauthConfig(strings.TrimSpace(redirectURI)).Exchange(ctx, code)
+	oauthCtx := oauthHTTPContext(ctx)
+	oauthCfg := s.oauthConfig(strings.TrimSpace(redirectURI))
+	token, err := oauthCfg.Exchange(oauthCtx, code)
 	if err != nil {
 		return Connection{}, fmt.Errorf("exchange google drive authorization code: %w", err)
 	}
@@ -171,13 +181,13 @@ func (s *Service) Exchange(ctx context.Context, redirectURI string, code string)
 		return Connection{}, errors.New("google did not return a refresh token")
 	}
 
-	httpClient := s.oauthConfig(strings.TrimSpace(redirectURI)).Client(ctx, token)
+	httpClient := oauthCfg.Client(oauthCtx, token)
 	userService, err := googleoauth.NewService(ctx, option.WithHTTPClient(httpClient))
 	if err != nil {
 		return Connection{}, fmt.Errorf("build google oauth client: %w", err)
 	}
 
-	userInfo, err := userService.Userinfo.Get().Do()
+	userInfo, err := userService.Userinfo.Get().Context(ctx).Do()
 	if err != nil {
 		return Connection{}, fmt.Errorf("load google account details: %w", err)
 	}
@@ -245,6 +255,7 @@ func (s *Service) UploadBackup(ctx context.Context, refreshToken string, name st
 	created, err := driveService.Files.Create(file).
 		Media(archive).
 		Fields("id,name,size,createdTime").
+		Context(ctx).
 		Do()
 	if err != nil {
 		return File{}, fmt.Errorf("upload google drive backup: %w", err)
@@ -278,7 +289,7 @@ func (s *Service) DownloadBackup(ctx context.Context, refreshToken string, fileI
 		return nil, File{}, err
 	}
 
-	response, err := driveService.Files.Get(strings.TrimSpace(fileID)).Download()
+	response, err := driveService.Files.Get(strings.TrimSpace(fileID)).Context(ctx).Download()
 	if err != nil {
 		return nil, File{}, fmt.Errorf("download google drive backup: %w", err)
 	}
@@ -302,7 +313,7 @@ func (s *Service) DeleteBackup(ctx context.Context, refreshToken string, fileID 
 		return err
 	}
 
-	if err := driveService.Files.Delete(strings.TrimSpace(fileID)).Do(); err != nil {
+	if err := driveService.Files.Delete(strings.TrimSpace(fileID)).Context(ctx).Do(); err != nil && !isNotFound(err) {
 		return fmt.Errorf("delete google drive backup: %w", err)
 	}
 
@@ -383,8 +394,9 @@ func (s *Service) driveService(ctx context.Context, refreshToken string) (*drive
 		return nil, ErrNotConnected
 	}
 
-	tokenSource := s.oauthConfig("").TokenSource(ctx, &oauth2.Token{RefreshToken: refreshToken})
-	httpClient := oauth2.NewClient(ctx, tokenSource)
+	oauthCtx := oauthHTTPContext(ctx)
+	tokenSource := s.oauthConfig("").TokenSource(oauthCtx, &oauth2.Token{RefreshToken: refreshToken})
+	httpClient := oauth2.NewClient(oauthCtx, tokenSource)
 	service, err := drive.NewService(ctx, option.WithHTTPClient(httpClient))
 	if err != nil {
 		return nil, fmt.Errorf("build google drive client: %w", err)
@@ -482,4 +494,127 @@ func isNotFound(err error) bool {
 		return true
 	}
 	return false
+}
+
+func oauthHTTPContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, oauth2.HTTPClient, googleHTTPClient)
+}
+
+type retryTransport struct {
+	base http.RoundTripper
+}
+
+func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	hasBody := req.Body != nil && req.Body != http.NoBody
+	if hasBody && req.GetBody == nil {
+		return base.RoundTrip(req)
+	}
+
+	var (
+		resp *http.Response
+		err  error
+	)
+	for attempt := range retryMaxAttempts {
+		attemptReq := req
+		if attempt > 0 {
+			attemptReq = req.Clone(req.Context())
+			if hasBody {
+				body, bodyErr := req.GetBody()
+				if bodyErr != nil {
+					if err != nil {
+						return nil, err
+					}
+					return nil, bodyErr
+				}
+				attemptReq.Body = body
+			}
+		}
+
+		resp, err = base.RoundTrip(attemptReq)
+		if attempt == retryMaxAttempts-1 || !shouldRetryRequest(req, resp, err) {
+			return resp, err
+		}
+
+		if resp != nil && resp.Body != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+		}
+		if sleepErr := sleepContext(req.Context(), retryBaseDelay<<attempt); sleepErr != nil {
+			return nil, sleepErr
+		}
+	}
+
+	return resp, err
+}
+
+func shouldRetryRequest(req *http.Request, resp *http.Response, err error) bool {
+	if req.Context().Err() != nil {
+		return false
+	}
+	if err != nil {
+		return isRetryableError(req, err)
+	}
+	if resp == nil {
+		return false
+	}
+	switch resp.StatusCode {
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	case http.StatusRequestTimeout, http.StatusInternalServerError:
+		return isIdempotentRequest(req)
+	default:
+		return false
+	}
+}
+
+func isRetryableError(req *http.Request, err error) bool {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return !dnsErr.IsNotFound
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	if !isIdempotentRequest(req) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "connection reset") ||
+		strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "broken pipe")
+}
+
+func isIdempotentRequest(req *http.Request) bool {
+	switch req.Method {
+	case http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete, http.MethodOptions:
+		return true
+	case http.MethodPost:
+		return req.Header.Get("Content-Range") != "" ||
+			(req.URL != nil && (req.URL.Query().Get("uploadType") == "resumable" || req.URL.Host == "oauth2.googleapis.com"))
+	default:
+		return false
+	}
+}
+
+func sleepContext(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
